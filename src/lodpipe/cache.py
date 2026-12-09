@@ -1,16 +1,15 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the lod and the limit: the two things that decide how
-long a result list may be.  When the store is full one resident is dropped so a
-burst of distinct requests cannot grow it without bound; picking the victim at
-random keeps admission unbiased when the popularity of requests shifts.
+The key is the full request identity (lod, score floor, limit): the floor and
+the limit both shape the answer, so two requests sharing a lod and limit but
+differing in ``min_score`` must never share an entry.  The resident count is
+kept at or below ``capacity`` with deterministic FIFO eviction; a capacity of
+zero means the store never retains anything.
 
 Values are handed back exactly as they were stored.
 """
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
@@ -24,7 +23,7 @@ class Cache:
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("lod"), spec.get("limit"))
+        return (spec["lod"], spec["min_score"], spec["limit"])
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -35,10 +34,15 @@ class Cache:
         return None
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            return
+        while len(self._data) >= self.capacity:
+            oldest = next(iter(self._data))
+            del self._data[oldest]
         self._data[key] = value
 
     def stats(self):

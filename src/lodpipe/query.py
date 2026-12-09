@@ -1,13 +1,17 @@
 """Request validation and result assembly.
 
-Validation is kept shallow on purpose: the caller is the entry point, the level
-table already types the target, and a deep check would duplicate the work.
+A request is valid only when it is a mapping with exactly the three documented
+keys, a known lod name, an integer score floor in ``[0, 1000]`` and a positive
+integer limit in ``[1, LIMIT_MAX]`` (``bool`` is rejected even though it is an
+``int`` subclass).  Invalid requests are rejected by the caller before any
+stat, meter or cache state moves.
 
-Assembly walks the record table, orders the result best first and trims it to
-the limit before the score floor is applied, so a floor never has to look at
-more entries than the caller asked for.
-
-One unit is charged per record examined.
+Assembly reads the level's pre-ranked table (best score first, chunk name as
+the tie break), applies the score floor as a prefix condition and trims to the
+limit -- exactly the reference ordering ``(score desc, id asc)`` with the floor
+applied before the limit.  Work is charged only on a cache miss: one unit for
+the assembly pass plus one unit per emitted hit, so a round of requests costs
+roughly ``requests + answers`` and stays flat as the corpus grows.
 """
 
 from __future__ import annotations
@@ -16,46 +20,67 @@ from . import Meter
 from . import index as index_mod
 
 SCORE_MAX = 1000
+SCORE_MIN = 0
 LIMIT_MAX = 50
 
-_FIELDS = ("lod", "min_score", "limit")
+_KEYS = ("lod", "min_score", "limit")
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a request."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    if "lod" not in spec or "min_score" not in spec or "limit" not in spec:
+    if set(spec.keys()) != set(_KEYS):
         return False, "bad_keys"
-    if spec["lod"] not in index_mod.LEVEL_BY_NAME:
+    name = spec["lod"]
+    floor = spec["min_score"]
+    limit = spec["limit"]
+    if not isinstance(name, str) or name not in index_mod.LEVEL_BY_NAME:
         return False, "bad_lod"
+    if isinstance(floor, bool) or not isinstance(floor, int):
+        return False, "bad_score"
+    if not SCORE_MIN <= floor <= SCORE_MAX:
+        return False, "bad_score"
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return False, "bad_limit"
+    if not 1 <= limit <= LIMIT_MAX:
+        return False, "bad_limit"
     return True, ""
 
 
-def _hit(record, name, score):
+def _hit(row, name):
+    chunk, score, kbytes = row
     return {
-        "id": record["chunk"],
+        "id": chunk,
         "lod": name,
-        "score": round(float(score), 3),
-        "kbytes": record["kbytes"],
+        "score": score,
+        "kbytes": kbytes,
     }
 
 
 def run(index, cache, spec, meter=None):
-    """Assemble the hits for a request."""
+    """Assemble the hits for one valid request; returns a list of hit dicts."""
     meter = meter if meter is not None else Meter()
     name = spec["lod"]
-    limit = spec["limit"]
     floor = spec["min_score"]
-    level = index_mod.LEVEL_BY_NAME[name]
+    limit = spec["limit"]
 
-    hits = cache.get(spec)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            hits.append(_hit(record, name, index_mod.score_of(record, level)))
-        cache.put(spec, hits)
-    hits.sort(key=lambda hit: -hit["score"])
-    del hits[limit:]
-    return [hit for hit in hits if hit["score"] >= floor]
+    cached = cache.get(spec)
+    if cached is not None:
+        return cached
+
+    table = index["tables"][name]
+    hits = []
+    meter.charge(1)
+    for row in table:
+        _chunk, score, _kbytes = row
+        if score < floor:
+            # The table is ranked by descending score: every later row fails.
+            break
+        if len(hits) >= limit:
+            break
+        meter.charge(1)
+        hits.append(_hit(row, name))
+
+    cache.put(spec, hits)
+    return hits
