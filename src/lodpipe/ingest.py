@@ -1,35 +1,45 @@
 """Intake for raw mesh chunk lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole record.  Later stages assume the six documented segments are present.
+Each raw line is checked against the documented shape before it becomes a record:
 
-Each line is charged one unit for the split plus one unit per segment
-normalised, so a normal line costs three units.
+* exactly six ``|`` separated segments,
+* a chunk name matching ``[a-z][a-z0-9_-]{1,15}``,
+* a family that normalises (strip + lower case) to one of :data:`KINDS`,
+* four integers within their documented range.
+
+A line that fails any check is dropped and counted under a short reason code; it
+never reaches a later stage.  Ids are assigned in acceptance order starting at 0.
+
+Work accounting: one unit per raw line examined plus one unit per record filed.
 """
 
 from __future__ import annotations
+
+import re
 
 from . import Meter
 
 KINDS = ("static", "skinned", "terrain", "prop")
 
+# (field, low, high, must_be_even) -- mirrors the documented record shape.
+FIELDS = (
+    ("tris", 100, 2000000, False),
+    ("kbytes", 10, 8000, False),
+    ("verts", 100, 9000000, False),
+    ("ms", 500, 120000, False),
+)
+
+NAME_PATTERN = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+NUMBER_PATTERN = re.compile(r"-?[0-9]{1,7}\Z")
+
 
 def clean_kind(kind):
-    """Normalise a family spelling for display."""
-    return kind.strip()
+    """Normalise a family spelling."""
+    return kind.strip().lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
-
-
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
 
 
 def check_line(line):
@@ -38,17 +48,24 @@ def check_line(line):
     if len(parts) != 6:
         return None, "bad_fields"
     name, kind, t1, t2, t3, t4 = parts
-    return (
-        {
-            "chunk": name,
-            "family": clean_kind(kind),
-            "tris": _number(t1),
-            "kbytes": _number(t2),
-            "verts": _number(t3),
-            "ms": _number(t4),
-        },
-        "",
-    )
+    if not NAME_PATTERN.match(name):
+        return None, "bad_name"
+    family = clean_kind(kind)
+    if family not in KINDS:
+        return None, "bad_family"
+    values = {}
+    for text, (field, low, high, even) in zip((t1, t2, t3, t4), FIELDS):
+        if not NUMBER_PATTERN.match(text):
+            return None, "bad_number"
+        value = int(text)
+        if even and value % 2:
+            return None, "bad_number"
+        if not low <= value <= high:
+            return None, "bad_range"
+        values[field] = value
+    payload = {"chunk": name, "family": family}
+    payload.update(values)
+    return payload, ""
 
 
 def parse_lines(lines, meter=None):
@@ -62,15 +79,11 @@ def parse_lines(lines, meter=None):
     reasons = {}
     for line in lines:
         meter.charge(1)
-        text = line.strip()
-        parts = text.split("|")
-        if len(parts) != 6:
-            _bump(reasons, "bad_fields")
-            continue
-        meter.charge(2)
-        payload, _code = check_line(text)
+        payload, code = check_line(line)
         if payload is None:
+            _bump(reasons, code)
             continue
+        meter.charge(1)
         payload["id"] = len(records)
         records.append(payload)
     return records, reasons
